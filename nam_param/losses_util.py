@@ -149,12 +149,15 @@ def floor_file_energies(table: torch.Tensor, floor_db_below_median: float | None
         return table, None, []
     if not (floor_db_below_median > 0 and floor_db_below_median < 200):
         raise ValueError("energy floor dB must be in (0, 200)")
-    if table.ndim != 1 or not bool((table >= 0).all()):
-        raise ValueError("energy table must be 1-D and nonnegative")
+    if table.ndim != 1 or not bool((torch.isfinite(table) & (table >= 0)).all()):
+        raise ValueError("energy table must be 1-D, finite, and nonnegative")
     median = float(table.double().median())
     if not median > 0:
-        raise ValueError("median file energy is zero: dataset silenzioso?")
-    floor = median * 10.0 ** (-floor_db_below_median / 10.0)
+        positive = table[table > 0]
+        if not positive.numel():
+            raise ValueError("All training files are silent")
+        median = float(positive.double().median())
+    floor = max(median * 10.0 ** (-floor_db_below_median / 10.0), torch.finfo(table.dtype).tiny)
     floored = [i for i, e in enumerate(table.tolist()) if e < floor]
     return table.clamp_min(floor), floor, floored
 
@@ -163,8 +166,8 @@ def floor_file_energies_paired(raw_table: torch.Tensor, pre_table: torch.Tensor,
     """Floor per-file raw energy relative to its median for the V4 training loss.
 
     For raw energy below the floor, multiply raw and pre-emphasized energy by
-    the same factor, floor / E_raw. This preserves their ratio and avoids flooring
-    a file solely because it has little high-frequency energy.
+    the same factor, floor / E_raw. For a zero denominator, use the median
+    spectral ratio of the other files, or unity if no positive ratio exists.
 
     Return the floored raw and pre-emphasized tables, raw floor, and affected indices.
     """
@@ -173,5 +176,15 @@ def floor_file_energies_paired(raw_table: torch.Tensor, pre_table: torch.Tensor,
         return raw_table, pre_table, None, []
     if pre_table.shape != raw_table.shape:
         raise ValueError("raw/pre tables must have the same shape")
-    factor = raw_f / raw_table.clamp_min(1e-30)
-    return raw_f, pre_table * factor, floor, idx
+    if not bool((torch.isfinite(pre_table) & (pre_table >= 0)).all()):
+        raise ValueError("pre-emphasized energy must be finite and nonnegative")
+    pre_f = pre_table * (raw_f / raw_table.clamp_min(1e-30))
+    missing = pre_f == 0
+    if bool(missing.any()):
+        has_ratio = (raw_table > 0) & (pre_table > 0)
+        ratios = pre_table[has_ratio].double() / raw_table[has_ratio].double()
+        typical_ratio = float(ratios.median()) if ratios.numel() else 1.0
+        pre_f[missing] = (raw_f[missing].double() * typical_ratio).clamp_min(
+            torch.finfo(pre_f.dtype).tiny
+        ).to(pre_f.dtype)
+    return raw_f, pre_f, floor, idx

@@ -83,10 +83,7 @@ def fold_knobs(model: ParametricWaveNet, g: torch.Tensor) -> ParametricWaveNet:
     for layer in _iter_layers(model.base):
         if variant == "film_linear":
             _fold_film_layer(layer, g)
-        elif variant == "shift_mlp":
-            _fold_shift_module(layer, g, layer.knob_proj)
         else:
-            # shift_linear (default ParametricWaveNet)
             _fold_shift_module(layer, g, layer.knob_proj)
     return model
 
@@ -94,11 +91,7 @@ def fold_knobs(model: ParametricWaveNet, g: torch.Tensor) -> ParametricWaveNet:
 def _fold_shift_module(layer, g: torch.Tensor, proj: nn.Module) -> None:
     """Add proj(g) into conv.bias; zero proj parameters."""
     with torch.no_grad():
-        if isinstance(proj, nn.Linear):
-            shift = proj(g).squeeze(0)
-        else:
-            # KnobMLP
-            shift = proj(g).squeeze(0)
+        shift = proj(g).squeeze(0)
         if layer.conv.bias is None:
             raise RuntimeError("Layer dilated conv has no bias; cannot fold knobs")
         layer.conv.bias.add_(shift)

@@ -7,8 +7,8 @@ NAM v3_0_0 layout (from nam.train.core._V3_DATA_INFO):
   t_validate        = 432_000
   first_blips_start = 480_000
 
-For short/synthetic datasets (n <= train_start + t_validate), falls back to
-using most of the file for train and the last 20% for val.
+Short and synthetic datasets use a proportional split when the NAM v3 split
+would leave less audio for training.
 """
 
 from __future__ import annotations
@@ -121,9 +121,9 @@ def parse_condition_name(name: Union[str, Path]):
 def infer_knob_names(manifest: dict, atol: float = 1e-3) -> List[str]:
     """Read knob order from manifest['knob_names'] or infer it from filenames.
 
-    Train and test entries must agree on knob names and order. Filename values
-    must match g within atol. Legacy two-knob datasets can use gain and treble
-    when filenames lack knob names.
+    When filenames encode the knobs, train and test entries must agree on the
+    order and values. An explicit manifest can also use ordinary filenames.
+    Legacy two-knob datasets can use gain and treble when filenames lack knobs.
     """
     explicit = manifest.get("knob_names")
     entries = list(manifest.get("train", [])) + list(manifest.get("test", []))
@@ -134,6 +134,10 @@ def infer_knob_names(manifest: dict, atol: float = 1e-3) -> List[str]:
         parsed = [parse_condition_name(e["y"]) for e in entries]
     except ValueError:
         parsed = None
+    if explicit is not None and parsed is not None:
+        declared = {str(name).lower() for name in explicit}
+        if not any(declared.intersection(names) for names, _ in parsed):
+            return list(explicit)
     if parsed is not None:
         names = parsed[0][0]
         for e, (n, v) in zip(entries, parsed):
@@ -153,7 +157,7 @@ def infer_knob_names(manifest: dict, atol: float = 1e-3) -> List[str]:
 
 
 def read_knob_names(dataset_dir: Union[str, Path]) -> List[str]:
-    with open(Path(dataset_dir) / "manifest.json") as f:
+    with open(Path(dataset_dir) / "manifest.json", encoding="utf-8") as f:
         return infer_knob_names(json.load(f))
 
 
@@ -161,10 +165,9 @@ def resolve_regions(n: int, v3: bool = True):
     """Return (train_start, train_stop, val_start, val_stop)."""
     if n < 2:
         raise ValueError("Audio too short for disjoint train/val regions")
-    if v3 and n > V3_TRAIN_START + V3_T_VALIDATE:
-        return V3_TRAIN_START, n + V3_VALIDATION_START, n + V3_VALIDATION_START, n
-    # short / synthetic fallback
     val_len = max(1, n // 5, min(n // 4, 48000))
+    if v3 and val_len >= V3_TRAIN_START + V3_T_VALIDATE:
+        return V3_TRAIN_START, n + V3_VALIDATION_START, n + V3_VALIDATION_START, n
     train_start = 0
     train_stop = n - val_len
     return train_start, train_stop, train_stop, n
@@ -187,7 +190,7 @@ class ParametricNAMDataset(Dataset):
         return_file_index: bool = False,
     ):
         self.dataset_dir = Path(dataset_dir)
-        with open(self.dataset_dir / "manifest.json") as f:
+        with open(self.dataset_dir / "manifest.json", encoding="utf-8") as f:
             self.manifest = json.load(f)
         self.sr = int(self.manifest.get("sample_rate", V3_SAMPLE_RATE))
         self.split = split
@@ -211,9 +214,7 @@ class ParametricNAMDataset(Dataset):
         if not self.entries:
             raise ValueError(f"No entries in manifest['{entries_key}']")
         for e in self.entries:
-            g = np.asarray(e["g"], dtype=np.float32)
-            if g.shape != (len(self.knob_names),) or not np.isfinite(g).all():
-                raise ValueError(f"Invalid g / knob_names for {e['y']}")
+            self._condition(e)
         if fixed_g is not None:
             target = np.asarray(list(fixed_g), dtype=np.float32)
             if target.shape != (len(self.knob_names),):
@@ -237,21 +238,8 @@ class ParametricNAMDataset(Dataset):
         self.y_list: List[np.ndarray] = []
         self.g_list: List[np.ndarray] = []
         for e in self.entries:
-            x = self.x_full
-            if "x" in e:
-                take_input = self.dataset_dir / e["x"]
-                x, take_sr = _read_wav_mono_f32(take_input)
-                if take_sr != self.sr or len(x) != len(self.x_full):
-                    raise ValueError(f"{take_input} differs from the reference sample rate or length")
+            x, y = self._take_audio(e)
             self.x_list.append(x)
-            y_path = self.dataset_dir / e["y"]
-            y, sr_y = _read_wav_mono_f32(y_path)
-            if sr_y != self.sr:
-                raise ValueError(f"{y_path} sr {sr_y} != {self.sr}")
-            if len(y) != len(self.x_full):
-                raise ValueError(
-                    f"{y_path} length {len(y)} != input {len(self.x_full)}"
-                )
             self.y_list.append(y)
             self.g_list.append(np.asarray(e["g"], dtype=np.float32))
 
@@ -284,6 +272,33 @@ class ParametricNAMDataset(Dataset):
             self.num_segments = ((self.num_segments + n_files - 1) // n_files) * n_files
 
         self.val_start_abs = va_s  # for ESR on val region of full files
+
+    def _condition(self, entry: dict) -> np.ndarray:
+        g = np.asarray(entry["g"], dtype=np.float32)
+        if g.shape != (len(self.knob_names),) or not np.isfinite(g).all():
+            raise ValueError(f"Invalid g / knob_names for {entry['y']}")
+        return g
+
+    def _take_audio(self, entry: dict) -> tuple[np.ndarray, np.ndarray]:
+        x = self.x_full
+        if "x" in entry:
+            take_input = self.dataset_dir / entry["x"]
+            x, take_sr = _read_wav_mono_f32(take_input)
+            if take_sr != self.sr or len(x) != len(self.x_full):
+                raise ValueError(f"{take_input} differs from the reference sample rate or length")
+        y_path = self.dataset_dir / entry["y"]
+        y, sr_y = _read_wav_mono_f32(y_path)
+        if sr_y != self.sr:
+            raise ValueError(f"{y_path} sr {sr_y} != {self.sr}")
+        if len(y) != len(self.x_full):
+            raise ValueError(f"{y_path} length {len(y)} != input {len(self.x_full)}")
+        return x, y
+
+    def validate_holdout(self) -> None:
+        """Check each held-out take before training without keeping its audio in memory."""
+        for entry in self.manifest.get("test") or []:
+            self._condition(entry)
+            self._take_audio(entry)
 
     def input_for(self, index: int) -> np.ndarray:
         return self.x_list[index]

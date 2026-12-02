@@ -51,9 +51,9 @@ class ProgressWriter:
             f"Aggiornato: {now_rome()}",
             f"Step: {f['step']}/{_fmt(total, 'd') if total else 'n/d'}{pct}",
             f"Loss train (media ultimi step): {_fmt(f['loss'])}",
-            f"Ultima validazione (step {_fmt(f['val_step'], 'd') if f['val_step'] is not None else 'n/d'}): "
+            f"Ultima validazione (step {_fmt(f['val_step'], 'd')}): "
             f"ESR media {_fmt(f['val'])}, con pavimento {_fmt(f['val_floored'])}",
-            f"Migliore (sceglie best.pt): {_fmt(f['best'])} allo step {_fmt(f['best_step'], 'd') if f['best_step'] is not None else 'n/d'}",
+            f"Migliore (sceglie best.pt): {_fmt(f['best'])} allo step {_fmt(f['best_step'], 'd')}",
             f"Velocità: {_fmt(f['sps'], '.2f')} step/s",
             f"Tempo rimanente stimato: {eta}",
             f"Avviato/ripreso: {f['started']}",
@@ -61,8 +61,8 @@ class ProgressWriter:
         if f["message"]:
             lines.append(f"Messaggio: {f['message']}")
         lines.append("")
-        lines.append("Se STATO è RUNNING ma 'Aggiornato' è vecchio di oltre 15 minuti, la sessione Colab è caduta:")
-        lines.append("riapri il notebook e fai Runtime -> Esegui tutte (riprende da solo).")
+        lines.append("Se STATO è RUNNING ma 'Aggiornato' è vecchio di oltre 15 minuti, controlla se la sessione Colab è ancora attiva.")
+        lines.append("Se si è interrotta, riapri il notebook e fai Runtime -> Esegui tutte (riprende da solo).")
         text = "\n".join(lines) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

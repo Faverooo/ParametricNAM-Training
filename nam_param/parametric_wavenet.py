@@ -240,7 +240,7 @@ class ParametricWaveNet(nn.Module):
 
     def load_stock_nam_weights(self, nam_path: Union[str, Path]) -> None:
         """Warm-start base WaveNet weights from a standard A1 .nam; leave knob_proj at 0."""
-        with open(nam_path, "r") as f:
+        with open(nam_path, encoding="utf-8") as f:
             nam_cfg = json.load(f)
         if nam_cfg.get("architecture") != "WaveNet":
             raise ValueError(f"Expected WaveNet .nam, got {nam_cfg.get('architecture')}")
@@ -309,6 +309,7 @@ def load_parametric(path: Union[str, Path]) -> ParametricWaveNet:
         channels = tuple(channels)
     use_bias = cfg.get("use_bias", True)
     mlp_hidden = cfg.get("mlp_hidden", 16)
+    head_scale = cfg.get("base_config", {}).get("head_scale")
     if variant == "shift_linear" and use_bias and channels is None:
         # Classic ParametricWaveNet (also works for variant-built shift_linear A1)
         try:
@@ -318,6 +319,8 @@ def load_parametric(path: Union[str, Path]) -> ParametricWaveNet:
                 sample_rate=cfg.get("sample_rate") or 48000.0,
             )
             model.load_state_dict(payload["state_dict"])
+            if head_scale is not None:
+                model.base._net._head_scale = head_scale
             return model
         except RuntimeError:
             pass
@@ -333,4 +336,6 @@ def load_parametric(path: Union[str, Path]) -> ParametricWaveNet:
         channels=channels,
     )
     model.load_state_dict(payload["state_dict"])
+    if head_scale is not None:
+        model.base._net._head_scale = head_scale
     return model

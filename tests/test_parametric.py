@@ -318,6 +318,9 @@ def test_dataset_causal_crops_and_wav():
     assert len(short[0][1])==short.region_len
     assert resolve_regions(912000)[1]>resolve_regions(912000)[0]
     assert resolve_regions(2)==(0,1,1,2)
+    assert resolve_regions(912001) == (0, 729601, 729601, 912001)
+    assert resolve_regions(4_559_999)[1] == 3_648_000
+    assert resolve_regions(4_560_000) == (480_000, 4_128_000, 4_128_000, 4_560_000)
     with tempfile.TemporaryDirectory() as tmp:
         audio=np.array([-1.,-.5,0.,.5,.999],dtype=np.float32)
         path=Path(tmp)/"pcm24.wav";_write_wav_mono_f32_pcm24(path,audio)
@@ -508,6 +511,7 @@ def test_resume_rejects_changed_dataset_at_same_path(tmp_path):
 
 
 def test_completed_epoch_resume_writes_checkpoint(tmp_path):
+    import pytest
     from train_param import main
 
     run = tmp_path / "run"
@@ -523,6 +527,100 @@ def test_completed_epoch_resume_writes_checkpoint(tmp_path):
     assert result["best_val_esr"] == original["mean_val_esr_floored"]
     assert (resumed / "train_state.pt").is_file()
     assert (resumed / "last.pt").is_file()
+    step_args = ["--steps" if arg == "--epochs" else arg for arg in args]
+    with pytest.raises(ValueError, match="Resume incompatible training mode"):
+        main(step_args + ["--out", str(run)])
+
+
+def test_legacy_resume_recovers_when_best_is_written_before_checkpoint(tmp_path):
+    import pytest
+    from unittest.mock import patch
+    import train_param
+
+    args = [
+        "--dataset", str(legacy_dataset()), "--out", str(tmp_path), "--device", "cpu",
+        "--channels", "2,1", "--batch-size", "1", "--segment-samples", "1000",
+        "--val-every", "1", "--checkpoint-every", "1",
+    ]
+    train_param.main(args + ["--steps", "1"])
+    state_path = tmp_path / "train_state.pt"
+    best_path = tmp_path / "best.pt"
+    state = torch.load(state_path, weights_only=False)
+    best = torch.load(best_path, weights_only=False)
+    state["args"].pop("run_id")
+    state["best_val"] += 100.0
+    metadata = best["config"]["metadata"]
+    metadata.pop("run_id")
+    metadata["best_val_esr"] = state["best_val"]
+    torch.save(state, state_path)
+    torch.save(best, best_path)
+
+    with patch.object(train_param, "save_train_state", side_effect=OSError("simulated interruption")):
+        with pytest.raises(OSError, match="simulated interruption"):
+            train_param.main(args + ["--steps", "2"])
+    improved = torch.load(best_path, weights_only=False)["config"]["metadata"]
+    assert improved["best_val_esr"] < state["best_val"]
+    report = train_param.main(args + ["--steps", "2"])
+    resumed = torch.load(state_path, weights_only=False)
+    assert report["best_val_esr"] <= improved["best_val_esr"]
+    assert resumed["args"]["run_id"] == improved["run_id"]
+
+
+def test_repeated_external_resume_keeps_destination_progress(tmp_path):
+    import pytest
+    from unittest.mock import patch
+    import train_param
+
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    args = [
+        "--dataset", str(legacy_dataset()), "--device", "cpu", "--channels", "2,1",
+        "--batch-size", "1", "--segment-samples", "1000", "--val-every", "1", "--checkpoint-every", "1",
+    ]
+    train_param.main(args + ["--out", str(source), "--steps", "1"])
+    state_path = source / "train_state.pt"
+    best_path = source / "best.pt"
+    state = torch.load(state_path, weights_only=False)
+    best = torch.load(best_path, weights_only=False)
+    state["best_val"] += 100.0
+    best["config"]["metadata"]["best_val_esr"] = state["best_val"]
+    torch.save(state, state_path)
+    torch.save(best, best_path)
+
+    resume = args + ["--resume", str(source), "--out", str(destination)]
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    untagged_best = torch.load(best_path, weights_only=False)
+    untagged_best["config"]["metadata"].pop("run_id")
+    torch.save(untagged_best, unrelated / "best.pt")
+    before = (unrelated / "best.pt").read_bytes()
+    with pytest.raises(ValueError, match="best model from a different training run"):
+        train_param.main(args + ["--resume", str(source), "--out", str(unrelated), "--steps", "2"])
+    assert (unrelated / "best.pt").read_bytes() == before
+
+    with patch.object(train_param, "save_train_state", side_effect=OSError("simulated interruption")):
+        with pytest.raises(OSError, match="simulated interruption"):
+            train_param.main(resume + ["--steps", "2"])
+    recovered_best = (destination / "best.pt").read_bytes()
+    recovered_score = torch.load(destination / "best.pt", weights_only=False)["config"]["metadata"]["best_val_esr"]
+    assert recovered_score < state["best_val"]
+    with patch.object(train_param, "copy_checkpoint", side_effect=AssertionError("best model would be overwritten")):
+        train_param.main(resume + ["--steps", "1"])
+    assert (destination / "best.pt").read_bytes() == recovered_best
+
+    train_param.main(resume + ["--steps", "2"])
+    result = train_param.main(resume + ["--steps", "3"])
+    assert result["steps_this_run"] == 1
+    assert result["steps"] == 3
+
+    destination_state = destination / "train_state.pt"
+    foreign = torch.load(destination_state, weights_only=False)
+    foreign["args"]["run_id"] = "unrelated-run"
+    torch.save(foreign, destination_state)
+    before = destination_state.read_bytes()
+    with pytest.raises(ValueError, match="different training run"):
+        train_param.main(resume + ["--steps", "4"])
+    assert destination_state.read_bytes() == before
 
 
 def test_early_stop_uses_default_step_budget(tmp_path):
@@ -599,7 +697,15 @@ def _check_v3_resume_and_warmstart(loss_kind, expected_def):
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
         source=build_a1_parametric_variant(variant="film_linear", channels=(2,1))
-        source.export_parametric(root/"source.pt")
+        head_scale = 0.125
+        source.base._net._head_scale = head_scale
+        source_path = root / "source.pt"
+        source.export_parametric(source_path)
+        # Legacy parametric checkpoints carry the scale in their exported config.
+        legacy = torch.load(source_path, weights_only=False)
+        del legacy["base_nam"]
+        torch.save(legacy, source_path)
+        assert load_parametric(source_path).base._net._head_scale == head_scale
         common=["--dataset",str(legacy_dataset()),"--variant","film_linear","--channels","2,1",
                 "--batch-size","2","--segment-samples","500","--segments-per-epoch","18",
                 "--val-every","2","--checkpoint-every","2","--device","cpu","--seed","41",
@@ -608,10 +714,18 @@ def _check_v3_resume_and_warmstart(loss_kind, expected_def):
         with contextlib.redirect_stdout(io.StringIO()):
             report=main(common+["--out",str(full),"--steps","4"])
             main(common+["--out",str(split),"--steps","2"])
+            if loss_kind == "esr_dual":
+                # Recover a checkpoint written before the scale was saved in its state.
+                state_path = split / "train_state.pt"
+                state = torch.load(state_path, weights_only=False)
+                del state["config"]["head_scale"]
+                torch.save(state, state_path)
             main(common+["--out",str(split),"--steps","4"])
         a=torch.load(full/"train_state.pt",weights_only=False)
         b=torch.load(split/"train_state.pt",weights_only=False)
         assert a["args"]["loss_def"] == expected_def
+        assert a["config"]["head_scale"] == b["config"]["head_scale"] == head_scale
+        assert load_parametric(split / "last.pt").base._net._head_scale == head_scale
         for k in a["model_state_dict"]: assert torch.equal(a["model_state_dict"][k],b["model_state_dict"][k]),k
         assert a["history"] == b["history"]
         assert report["zero_input_train_conditions"] and report["zero_input_test_conditions"]

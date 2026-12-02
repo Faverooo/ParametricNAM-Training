@@ -10,15 +10,13 @@ import sys
 import tempfile
 
 
-def stage_dataset(manifest: Path, destination: Path) -> None:
+def stage_dataset(manifest: Path, destination: Path) -> dict:
     """Stage an aligned dataset in a fresh directory, preserving target filenames."""
+    from nam_param.dataset import reference_audio_path
+
     document = json.loads(manifest.read_text(encoding="utf-8"))
     root = manifest.parent
-    input_name = Path(document.get("x", "input.wav"))
-    input_wav = root / input_name
-    if not input_wav.is_file() and input_name == Path("input_corto.wav"):
-        # Captures from the Night Train exporter share this WAV across subsets.
-        input_wav = root.parent / input_name
+    input_wav = reference_audio_path(root, document)
     print(f"Copying reference audio: {input_wav}", flush=True)
     shutil.copyfile(input_wav, destination / "input.wav")
     document["x"] = "input.wav"
@@ -37,18 +35,35 @@ def stage_dataset(manifest: Path, destination: Path) -> None:
             shutil.copyfile(source, target)
             entry["y"] = relative.as_posix()
             if "x" in entry:
-                take_input = relative.with_name("input.wav" if source.name == "loopback.wav" else "loopback.wav")
+                input_name = "input.wav" if source.name.casefold() == "loopback.wav" else "loopback.wav"
+                take_input = relative.with_name(input_name)
                 shutil.copyfile(root / entry["x"], destination / take_input)
                 entry["x"] = take_input.as_posix()
             copied = index + 1
             if copied % 10 == 0 or copied == len(entries):
                 print(f"Copied {copied}/{len(entries)} {split} takes.", flush=True)
     (destination / "manifest.json").write_text(json.dumps(document, indent=2), encoding="utf-8")
+    return document
 
 
 def file_sha256(path: Path) -> str:
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def can_retry_failed_start(output: Path) -> bool:
+    # Keep checkpoints and published results bound to their original dataset.
+    if any((output / name).exists() for name in (
+        "train_state.pt", "train_state.prev.pt", "best.pt", "last.pt", "report.json", "model.pnam",
+    )):
+        return False
+    try:
+        with (output / "progress.txt").open(encoding="utf-8") as progress:
+            return progress.readline().strip() == "STATO: ERROR" and any(
+                line.startswith("Step: 0/") for line in progress
+            )
+    except FileNotFoundError:
+        return False
 
 
 def main():
@@ -71,17 +86,28 @@ def main():
         parser.error("Early-stop steps must be nonnegative")
 
     print("Loading training dependencies.", flush=True)
-    from export_pnam import export, suggested_output_trim
+    from export_pnam import captured_dial_pairs, export, load_profile, suggested_output_trim, validate_dial_mapping
     from nam_param.dataset import read_knob_names
+    from nam_param.progress import ProgressWriter
     from train_param import train_state_exists
 
+    try:
+        profile = load_profile(args.profile)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pnam-data-", dir=args.scratch) as stage:
         dataset = Path(stage)
-        stage_dataset(args.manifest, dataset)
-        profile = json.loads(args.profile.read_text(encoding="utf-8"))
+        document = stage_dataset(args.manifest, dataset)
         if [control["id"] for control in profile["controls"]] != read_knob_names(dataset):
             parser.error("Profile control IDs must match the dataset knob order")
+        dial_pairs = captured_dial_pairs(document)
+        try:
+            validate_dial_mapping(profile, dial_pairs)
+        except ValueError as error:
+            parser.error(str(error))
+        staged_profile = dataset / "profile.json"
+        staged_profile.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
 
         audio_paths = sorted(dataset.rglob("*.wav"))
         print(f"Verifying {len(audio_paths)} staged WAV files.", flush=True)
@@ -97,11 +123,16 @@ def main():
             "validation_interval": args.val_every,
         }
         run_config = args.out / "run_config.json"
-        if run_config.exists() and json.loads(run_config.read_text(encoding="utf-8")) != signature:
-            parser.error("This output directory belongs to a different configuration or manifest")
-        if not run_config.exists():
+        if run_config.exists():
+            write_config = json.loads(run_config.read_text(encoding="utf-8")) != signature
+            if write_config and not can_retry_failed_start(args.out):
+                parser.error("This output directory belongs to a different configuration or manifest")
+        else:
             if train_state_exists(args.out / "train_state.pt"):
                 parser.error("Use a new output directory for a run without run_config.json")
+            write_config = True
+        if write_config:
+            ProgressWriter(args.out / "progress.txt", run_name=args.out.name, total_steps=args.steps).write()
             temporary = run_config.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(signature, indent=2) + "\n", encoding="utf-8")
             temporary.replace(run_config)
@@ -119,9 +150,9 @@ def main():
             "--checkpoint-every", str(args.checkpoint_every),
             "--early-stop-steps", str(args.early_stop_steps),
         ], check=True)
-    report = json.loads((args.out / "report.json").read_text(encoding="utf-8"))
-    trim = suggested_output_trim(report["validation_prediction_peak"])
-    export(args.out / "best.pt", args.profile, args.out / "model.pnam", output_trim_db=trim)
+        report = json.loads((args.out / "report.json").read_text(encoding="utf-8"))
+        trim = suggested_output_trim(report["validation_prediction_peak"])
+        export(args.out / "best.pt", staged_profile, args.out / "model.pnam", output_trim_db=trim, dial_pairs=dial_pairs)
     print(f"Exported model.pnam with default output trim {trim:+.1f} dB.")
 
 

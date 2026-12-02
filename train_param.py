@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import filecmp
 import hashlib
 import json
 import random
@@ -42,13 +43,14 @@ import nam_param._tk_stub  # noqa: F401
 from nam_param.device import resolve_device, device_label
 from nam_param.parametric_wavenet import build_a1_parametric, load_parametric
 from nam_param.variants import build_a1_parametric_variant
-from nam_param.dataset import ParametricNAMDataset, read_knob_names, reference_audio_path
+from nam_param.dataset import ParametricNAMDataset, V3_TRAIN_START, V3_T_VALIDATE, read_knob_names, reference_audio_path
 from nam_param.losses_util import (mse_loss, esr_loss, esr_per_item, preemphasized_esr_mean,
-                                   file_normalized_esr, file_train_energies, floor_file_energies,
+                                   file_normalized_esr, file_train_energies,
                                    floor_file_energies_paired)
 from nam_param.warmstart import expand_knob_warm_start
 from nam_param.progress import ProgressWriter
 from nam_param.bake import bake_knobs_into_nam
+from export_pnam import captured_dial_pairs
 
 
 def parse_args(argv=None):
@@ -353,7 +355,7 @@ def knob_marginals(rows, knob_names, key):
 
 def write_rows_csv(path, rows, knob_names, key):
     import csv
-    with open(path, "w", newline="") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["file"] + list(knob_names) + [key, "esr_floored", "floored", "signal_power_dbfs"])
         for r in rows:
@@ -388,6 +390,7 @@ def save_train_state(path: Path, model, opt, sched, step, epoch, best_val, args_
             "knob_dim": model.knob_dim,
             "knob_names": model.knob_names,
             "sample_rate": model.sample_rate or 48000.0,
+            "head_scale": model.base._net._head_scale,
             "channels": args_dict.get("channels"),
         },
     }
@@ -407,6 +410,20 @@ def previous_state_path(path: Path) -> Path:
 
 def train_state_exists(path: Path) -> bool:
     return path.is_file() or previous_state_path(path).is_file()
+
+
+def checkpoint_run_id(state, path: Path):
+    run_id = state.get("args", {}).get("run_id")
+    if run_id is not None:
+        return run_id
+    # Interrupted legacy migrations must derive the same ID on the next attempt.
+    with path.open("rb") as checkpoint:
+        return "legacy-" + hashlib.file_digest(checkpoint, "sha256").hexdigest()
+
+
+def best_model_config(path: Path):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    return checkpoint.get("config", {})
 
 
 def load_train_state(path: Path, device, *, with_source=False):
@@ -627,6 +644,7 @@ def _main(args, out, prog):
             raise ValueError("parametric warm-start variant mismatch")
         if list(source.knob_names) == list(model.knob_names):
             model.load_state_dict(source.state_dict(), strict=True)
+            model.base._net._head_scale = source.base._net._head_scale
         else:
             # For example, new mid and bass columns start at zero when expanding exp3 to exp4.
             warm_info = expand_knob_warm_start(model, source)
@@ -648,15 +666,18 @@ def _main(args, out, prog):
         fixed_g=fixed_g,
         return_file_index=True,
     )
+    if train_ds.sr != 48000 or train_ds.knob_names != model.knob_names:
+        raise ValueError(f"Trainer expects 48 kHz and g ordered as {model.knob_names}")
+    train_ds.validate_holdout()
     # The V2 denominator is each file's full training-region energy.
     # Compute it once with the same pre-emphasis as the loss.
     pre_emph = None if args.no_pre_emph else args.pre_emph
     file_energy_table = file_train_energies(
         train_ds.y_list, train_ds.region_start, train_ds.region_stop, pre_emph
-    ).to(device)
+    )
     raw_file_energy_table = (file_train_energies(
         train_ds.y_list, train_ds.region_start, train_ds.region_stop, None
-    ).to(device) if args.loss in ("esr_dual", "esr_dc") else None)
+    ) if args.loss in ("esr_dual", "esr_dc") else None)
     # Keep held-out tests out of best checkpoint selection.
     # A deterministic pass covers the full validation region of each training condition,
     # with equal weight per condition and only fixed_g for the baseline.
@@ -668,8 +689,9 @@ def _main(args, out, prog):
         names = [train_ds.entries[i]["y"] for i in floored_idx]
         print(f"Loss v4: pavimento normalizzatore = mediana - {args.energy_floor_db:g} dB = "
               f"{10*np.log10(raw_floor):.1f} dBFS (potenza raw); file pavimentati {len(names)}/{len(train_ds.y_list)}: {names}")
-    if train_ds.sr != 48000 or train_ds.knob_names != model.knob_names:
-        raise ValueError(f"Trainer expects 48 kHz and g ordered as {model.knob_names}")
+    file_energy_table = file_energy_table.to(device)
+    if raw_file_energy_table is not None:
+        raw_file_energy_table = raw_file_energy_table.to(device)
     val_ds = validation_view(train_ds)
 
     sampler = StatefulSegmentSampler(train_ds, seed=args.seed)
@@ -712,8 +734,10 @@ def _main(args, out, prog):
     # Compare dataset contents because the path can change between sessions.
     args_dict["dataset_fingerprint"] = dataset_fingerprint(args.dataset)
     args_dict["audio_fingerprint"] = audio_fingerprint(args.dataset, train_ds.manifest)
+    args_dict["train_region"] = [train_ds.region_start, train_ds.region_stop]
     args_dict["warm_start_info"] = warm_info
     select_floored = args.energy_floor_db is not None
+    dial_pairs = captured_dial_pairs(train_ds.manifest)
     val_floor_power = raw_floor if select_floored else None
     print(f"Loss: {args_dict['loss_def']} | grad_clip={args.grad_clip:g}")
     samples_per_step = args.batch_size * train_ds.segment_samples
@@ -735,13 +759,27 @@ def _main(args, out, prog):
     best_step = None
     if resume_path is not None:
         resume_in_place = resume_path.parent.resolve() == out.resolve()
+        state, loaded_state_path = load_train_state(resume_path, device if resume_in_place else "cpu", with_source=True)
+        run_id = checkpoint_run_id(state, loaded_state_path)
+        destination_state = out / "train_state.pt"
+        if not resume_in_place and train_state_exists(destination_state):
+            destination, actual_path = load_train_state(destination_state, "cpu", with_source=True)
+            if checkpoint_run_id(destination, actual_path) != run_id:
+                raise ValueError("The output directory already holds a checkpoint from a different training run")
+            if int(destination.get("step", 0)) < int(state.get("step", 0)):
+                raise ValueError("The output directory checkpoint predates the requested resume checkpoint")
+            state, loaded_state_path = destination, actual_path
+            resume_path = destination_state
+            resume_in_place = True
         checkpoint_current = resume_in_place and resume_path.name == "train_state.pt"
         print(f"Resuming from {resume_path}")
-        state, loaded_state_path = load_train_state(resume_path, device, with_source=True)
         old = state.get("args", {})
+        old_mode = "epochs" if old.get("steps") is None and old.get("epochs") is not None else "steps"
+        new_mode = "steps" if args.steps is not None else "epochs"
+        if old_mode != new_mode:
+            raise ValueError(f"Resume incompatible training mode: checkpoint uses {old_mode}, requested {new_mode}")
         prior_run_id = old.get("run_id")
-        if prior_run_id is not None:
-            args_dict["run_id"] = prior_run_id
+        args_dict["run_id"] = run_id
         if old.get("loss_def") != args_dict["loss_def"]:
             raise ValueError(
                 f"Checkpoint {resume_path} usa la loss {old.get('loss_def', 'v1 (ESR per crop)')}, "
@@ -751,6 +789,13 @@ def _main(args, out, prog):
             raise ValueError(f"Resume incompatible option dataset: manifest diverso ({old.get('dataset')} -> {args.dataset})")
         if old.get("audio_fingerprint", args_dict["audio_fingerprint"]) != args_dict["audio_fingerprint"]:
             raise ValueError("Resume incompatible option dataset: WAV content changed")
+        previous_region = old.get("train_region")
+        if previous_region is None:
+            frames = len(train_ds.x_full)
+            previous_region = ([V3_TRAIN_START, frames - V3_T_VALIDATE] if frames > V3_TRAIN_START + V3_T_VALIDATE
+                               else args_dict["train_region"])
+        if previous_region != args_dict["train_region"]:
+            raise ValueError("Resume incompatible training split: start a new run for this dataset")
         if old.get("dataset") != args_dict["dataset"]:
             print(f"  dataset in un percorso nuovo ({args.dataset}), stesso manifest: ok")
         # Keep the original warm-start information when resuming a run.
@@ -782,14 +827,15 @@ def _main(args, out, prog):
         history = list(state.get("history", []))
         source_best = resume_path.with_name("best.pt")
         best_matches_run = False
+        head_scale = state.get("config", {}).get("head_scale")
+        legacy_head_scale = None
         if source_best.is_file():
-            payload = torch.load(source_best, map_location="cpu", weights_only=False)
-            metadata = payload.get("config", {}).get("metadata", {})
-            del payload
+            best_config = best_model_config(source_best)
+            metadata = best_config.get("metadata", {})
             saved_score = metadata.get("best_val_esr", best_val)
             saved_run_id = metadata.get("run_id")
-            best_matches_run = saved_run_id == prior_run_id or (
-                saved_run_id is None and np.isfinite(best_val) and saved_score == best_val
+            best_matches_run = saved_run_id == args_dict["run_id"] or (
+                saved_run_id is None and (prior_run_id is None or (np.isfinite(best_val) and saved_score == best_val))
             )
             if best_matches_run and (not np.isfinite(saved_score) or saved_score > best_val):
                 raise ValueError(f"{source_best} does not match the best score in the training checkpoint")
@@ -797,13 +843,44 @@ def _main(args, out, prog):
                 checkpoint_current = checkpoint_current and saved_score == best_val
                 best_val = saved_score
                 best_step = metadata.get("step")
+                legacy_head_scale = best_config.get("base_config", {}).get("head_scale")
+        if not resume_in_place:
+            output_best = out / "best.pt"
+            if output_best.is_file():
+                best_config = best_model_config(output_best)
+                metadata = best_config.get("metadata", {})
+                saved_run_id = metadata.get("run_id")
+                copied_legacy_best = (
+                    saved_run_id is None and best_matches_run and filecmp.cmp(source_best, output_best, shallow=False)
+                )
+                if saved_run_id != run_id and not copied_legacy_best:
+                    raise ValueError("The output directory already holds a best model from a different training run")
+                saved_score = metadata.get("best_val_esr", float("inf"))
+                if copied_legacy_best or (np.isfinite(saved_score) and saved_score <= best_val):
+                    source_best = output_best
+                    best_matches_run = True
+                    if not copied_legacy_best:
+                        best_val = saved_score
+                    best_step = metadata.get("step")
+                    legacy_head_scale = best_config.get("base_config", {}).get("head_scale")
         if np.isfinite(best_val):
             if not best_matches_run:
                 raise ValueError(f"Resume requires the matching best model at {source_best}")
-            if not resume_in_place:
+            if not resume_in_place and source_best != out / "best.pt":
                 for source in (source_best.with_suffix(".json"), source_best):
                     if source.is_file():
                         copy_checkpoint(source, out / source.name)
+        if head_scale is None:
+            head_scale = legacy_head_scale
+        if head_scale is None and old.get("init_from"):
+            from nam.models import init_from_nam
+
+            with open(old["init_from"], encoding="utf-8") as donor:
+                head_scale = init_from_nam(json.load(donor))._net._head_scale
+        if head_scale is None and old.get("init_parametric") and warm_info:
+            head_scale = load_parametric(old["init_parametric"]).base._net._head_scale
+        if head_scale is not None:
+            model.base._net._head_scale = head_scale
         if state.get("rng_state"):
             restore_rng_state(state["rng_state"], train_ds, sampler, loader_generator)
         else:
@@ -873,6 +950,7 @@ def _main(args, out, prog):
                 model.export_parametric(out / "best.pt", metadata={
                     "best_val_esr": best_val, "step": step, "val_esr_raw_mean": val_esr,
                     "run_id": args_dict["run_id"],
+                    "captured_dial_pairs": dial_pairs,
                     "selection_metric": "floored_mean" if select_floored else "mean",
                     "loss_def": args_dict["loss_def"], "knob_names": knob_names})
                 print(f"  saved best -> {out / 'best.pt'}")
@@ -887,6 +965,26 @@ def _main(args, out, prog):
 
     def patience_expired():
         return args.early_stop_steps > 0 and best_step is not None and step - best_step >= args.early_stop_steps
+
+    def train_batch(batch):
+        x, y, g, fi = batch
+        x, y, g = (t.to(device, non_blocking=is_cuda) for t in (x, y, g))
+        opt.zero_grad(set_to_none=True)
+        pred = model(x, g, pad_start=False)
+        file_indices = fi.to(device)
+        loss = compute_batch_loss(
+            pred, y, pre_emph, args.loss, args.mrstft_weight, mrstft_mod,
+            file_energy=file_energy_table[file_indices],
+            raw_file_energy=(raw_file_energy_table[file_indices] if raw_file_energy_table is not None else None),
+            raw_weight=args.raw_weight, dc_weight=args.dc_weight,
+        )
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite loss at step {step}")
+        loss.backward()
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
+        opt.step()
+        return float(loss.item())
 
     stopped_early = False
 
@@ -912,55 +1010,44 @@ def _main(args, out, prog):
                 sampler.new_epoch()
                 data_iter = iter(train_loader)
                 batch = next(data_iter)
-            x, y, g, fi = batch
-            x, y, g = (t.to(device, non_blocking=is_cuda) for t in (x, y, g))
-            opt.zero_grad(set_to_none=True)
-            pred = model(x, g, pad_start=False)
-            loss = compute_batch_loss(
-                pred, y, pre_emph, args.loss, args.mrstft_weight, mrstft_mod,
-                file_energy=file_energy_table[fi.to(device)],
-                raw_file_energy=(raw_file_energy_table[fi.to(device)] if raw_file_energy_table is not None else None),
-                raw_weight=args.raw_weight, dc_weight=args.dc_weight,
-            )
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite loss at step {step}")
-            loss.backward()
-            if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
-            opt.step()
+            running += train_batch(batch)
             step += 1
-            running += float(loss.item())
             n_run += 1
             if step % args.lr_step_every == 0:
                 sched.step()
             if step - start_step > 3:  # Skip the initial cuDNN benchmark and warmup steps.
                 train_time += time.time() - t_step
                 train_steps_timed += 1
-            if step % args.log_every == 0:
+            log_due = step % args.log_every == 0
+            progress_due = step % args.progress_every == 0 or step == target_steps
+            if log_due or progress_due:
+                sec_per_step = train_time / max(train_steps_timed, 1)
+                # Include this step's pending validation and the forced final one.
+                n_val_left = target_steps // args.val_every - (step - 1) // args.val_every
+                if target_steps % args.val_every:
+                    n_val_left += 1
+                avg_val = val_seconds_total / val_count if val_count else 0.0
+                eta_h = (sec_per_step * (target_steps - step) + n_val_left * avg_val) / 3600.0
+            if log_due:
                 dt = time.time() - last_log
                 sps = n_run / max(dt, 1e-9)
-                sec_per_step = train_time / max(train_steps_timed, 1)
-                eta_h = sec_per_step * (target_steps - step) / 3600.0
-                n_val_left = max(0, (target_steps - step) // args.val_every)
+                estimate = (f"~{sec_per_step*1000/60:.1f} min/1000 step, "
+                            f"ETA ~{eta_h:.1f} h (incluse {n_val_left} validazioni)"
+                            if train_steps_timed else "ETA n/d")
                 print(
                     f"step {step:7d}/{target_steps}  loss={running/max(n_run,1):.6g}  "
                     f"{sps:.2f} steps/s ({sps * samples_per_step / 1e6:.2f} M campioni/s)  "
-                    f"lr={sched.get_last_lr()[0]:.6g}  | ~{sec_per_step*1000/60:.1f} min/1000 step, "
-                    f"ETA ~{eta_h:.1f} h (+{n_val_left} validazioni)"
+                    f"lr={sched.get_last_lr()[0]:.6g}  | {estimate}"
                 )
                 prog.update(loss=running / max(n_run, 1))
                 running = 0.0
                 n_run = 0
                 last_log = time.time()
-            if step % args.progress_every == 0 or step == target_steps:
-                sec_per_step = train_time / max(train_steps_timed, 1)
-                n_val_left = max(0, (target_steps - step) // args.val_every)
-                avg_val = val_seconds_total / val_count if val_count else 0.0
+            if progress_due:
                 if n_run:
                     prog.update(loss=running / n_run)
                 prog.update(step=step, sps=(1.0 / sec_per_step if train_steps_timed else None),
-                            eta_h=(sec_per_step * (target_steps - step) + n_val_left * avg_val) / 3600.0
-                            if train_steps_timed else None)
+                            eta_h=eta_h if train_steps_timed else None)
                 prog.write("RUNNING")
             maybe_validate_and_ckpt(force=patience_expired())
             stopped_early = step < target_steps and patience_expired()
@@ -979,25 +1066,13 @@ def _main(args, out, prog):
             epoch_loss = 0.0
             n_batches = 0
             t_epoch = time.time()
-            for x, y, g, fi in train_loader:
-                x, y, g = (t.to(device, non_blocking=is_cuda) for t in (x, y, g))
-                opt.zero_grad(set_to_none=True)
-                pred = model(x, g, pad_start=False)
-                loss = compute_batch_loss(
-                    pred, y, pre_emph, args.loss, args.mrstft_weight, mrstft_mod,
-                    file_energy=file_energy_table[fi.to(device)],
-                    raw_file_energy=(raw_file_energy_table[fi.to(device)] if raw_file_energy_table is not None else None),
-                    raw_weight=args.raw_weight, dc_weight=args.dc_weight,
-                )
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Non-finite loss at step {step}")
-                loss.backward()
-                if args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
-                opt.step()
-                epoch_loss += float(loss.item())
+            for batch in train_loader:
+                epoch_loss += train_batch(batch)
                 n_batches += 1
                 step += 1
+                if step % args.progress_every == 0:
+                    prog.update(step=step, loss=epoch_loss / n_batches)
+                    prog.write("RUNNING", f"epoca {epoch}/{args.epochs}")
             sched.step()
             avg_loss = epoch_loss / max(n_batches, 1)
             elapsed = time.time() - t_epoch
@@ -1027,8 +1102,12 @@ def _main(args, out, prog):
                 best_step = step
                 model.export_parametric(out / "best.pt", metadata={
                     "best_val_esr": best_val, "epoch": epoch, "step": step, "run_id": args_dict["run_id"],
+                    "captured_dial_pairs": dial_pairs,
                 })
             write_checkpoint()
+            prog.update(step=step, loss=avg_loss, sps=steps_per_s, val=val_esr,
+                        val_floored=row["val_esr_floored"], val_step=step, best=best_val, best_step=best_step)
+            prog.write("RUNNING", f"epoca {epoch}/{args.epochs} completata")
         if step > 0 and step != last_ckpt_step:
             write_checkpoint()
 
